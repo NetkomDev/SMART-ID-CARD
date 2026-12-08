@@ -1,6 +1,15 @@
 import { gateIntro, gateHelp } from "../../shared/portal-ui";
 import "./styles.css";
 import { ParentSession } from "../../shared/parent-session";
+import { PortalError } from "../../shared/portal-session";
+import {
+  LS_LOCKED_KEY,
+  isSessionLocked,
+  purgeAllParentClientStorage,
+  readStoredSnapshotAsync,
+  readStoredSnapshotSync,
+  writeStoredSnapshot,
+} from "../../shared/parent-vault-store";
 import { setupInstallPrompt, promptOrOfferInstall, isInstalled } from "../../shared/install-prompt";
 
 function showLoadingOverlay(show: boolean, text = "Memproses...") {
@@ -94,10 +103,9 @@ const CACHE_KEYS = {
   TODAY: (studentId: string) => `aksis_parent_today_${studentId}_v3`
 };
 
-const SNAPSHOT_KEY = "aksis_parent_snapshot_v4";
-
 interface ParentOfflineSnapshot {
   timestamp: number;
+  userId?: string;
   profileName: string;
   children: Child[];
   selectedChildId: string;
@@ -105,12 +113,14 @@ interface ParentOfflineSnapshot {
 }
 
 function loadParentSnapshot(): ParentOfflineSnapshot | null {
-  try {
-    const raw = localStorage.getItem(SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (parsed && Array.isArray(parsed.children)) return parsed;
-  } catch {}
+  const parsed = readStoredSnapshotSync<ParentOfflineSnapshot>();
+  if (parsed && Array.isArray(parsed.children)) return parsed;
+  return null;
+}
+
+async function loadParentSnapshotFromIdb(): Promise<ParentOfflineSnapshot | null> {
+  const parsed = await readStoredSnapshotAsync<ParentOfflineSnapshot>();
+  if (parsed && Array.isArray(parsed.children)) return parsed;
   return null;
 }
 
@@ -126,23 +136,49 @@ function saveParentSnapshot(patch: Partial<ParentOfflineSnapshot>) {
     const updated: ParentOfflineSnapshot = {
       ...current,
       ...patch,
+      ...(portal.context?.id ? { userId: portal.context.id } : {}),
       todayByChild: {
         ...current.todayByChild,
         ...(patch.todayByChild || {})
       },
       timestamp: Date.now()
     };
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(updated));
+    void writeStoredSnapshot(updated);
   } catch {}
 }
 
-function clearParentSnapshot() {
-  try {
-    localStorage.removeItem(SNAPSHOT_KEY);
-  } catch {}
+function createFallbackTodayData(child: Child): ParentTodayData {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Makassar";
+  return {
+    student_id: child.student_id,
+    timezone: tz,
+    as_of: new Date().toISOString(),
+    profile: {
+      full_name: child.full_name,
+      first_name: child.full_name.split(/\s+/)[0] ?? "Siswa",
+      school_name: child.school_name,
+      class_name: child.class_name ?? "Belum ada kelas",
+      photo_url: child.photo_url ?? null
+    },
+    events: []
+  };
 }
 
 const parentMemoryCache = new Map<string, unknown>();
+
+function resetMemoryCache() {
+  parentMemoryCache.clear();
+  cachedChildren = null;
+  cachedParentName = "";
+  selectedChildId = "";
+}
+
+async function purgeLocalParentData() {
+  resetMemoryCache();
+  await purgeAllParentClientStorage();
+}
+
+portal.onPurge = resetMemoryCache;
 
 function getStoredCache<T>(key: string): T | null {
   if (parentMemoryCache.has(key)) {
@@ -683,7 +719,6 @@ function openAbsencePermitModal(
 
 function loginView(message = "Pindai QR Portal Orang Tua dari sekolah untuk mendaftar. Sudah punya akun? Minta QR pribadi kepada admin jika perlu masuk kembali.", _isError = false) {
   viewRevision++; dashboardVisible = false;
-  parentMemoryCache.clear(); clearParentSnapshot(); cachedChildren = null; cachedParentName = ""; selectedChildId = "";
   const hasQR = Boolean(portal.enrollmentToken);
   root.innerHTML = `<main class="parent-content"><section class="link-card"><h1>Portal Orang Tua</h1>
     <p id="auth-message" role="status">${esc(hasQR && !_isError ? "Lengkapi data berikut sesuai data anak di sekolah. Tidak perlu email atau password." : message)}</p>
@@ -1229,12 +1264,23 @@ async function fetchDashboardData(targetChildId?: string): Promise<boolean> {
       renderDashboardUI(cachedChildren, selected, data);
     }
 
+    lastSyncCompletedAt = Date.now();
     return true;
   } catch (err: any) {
-    if (activeTab === "home" && !dashboardVisible) {
-      loginView(err instanceof Error ? err.message : "Belum dapat memuat aktivitas.", true);
-    } else if (dashboardVisible) {
+    if (err instanceof PortalError && (err.status === 401 || err.status === 403)) {
+      await purgeLocalParentData();
+      loginView("Sesi akses berakhir atau telah dicabut. Silakan minta QR pemulihan kepada admin sekolah.", true);
+      return false;
+    }
+    if (dashboardVisible) {
       showOfflineNotice();
+    } else if (cachedChildren?.length) {
+      const fallbackChild = cachedChildren.find(c => c.student_id === (targetChildId || selectedChildId)) ?? cachedChildren[0]!;
+      const cachedToday = getStoredCache<ParentTodayData>(CACHE_KEYS.TODAY(fallbackChild.student_id));
+      renderDashboardUI(cachedChildren, fallbackChild, cachedToday ?? createFallbackTodayData(fallbackChild));
+      showOfflineNotice();
+    } else if (activeTab === "home") {
+      loginView("Koneksi internet sedang terputus. Periksa jaringan lalu coba kembali.", true);
     }
     return false;
   } finally {
@@ -1585,8 +1631,8 @@ async function profileView() {
           Akses ini terenkripsi dan terhubung langsung ke server sekolah. Hubungi admin sekolah apabila terdapat kendala data anak.
         </p>
         <div class="persistent-access-note">
-          <strong>Sesi aman pada browser ini</strong>
-          <span>Akses mengikuti data anak yang ditautkan ke akun ini dan dapat dicabut oleh sekolah.</span>
+          <strong>Sinkronisasi perangkat aktif (6 bulan)</strong>
+          <span>Perangkat ini tetap terhubung otomatis dengan daftar anak Anda minimal 6 bulan sejak terakhir dibuka tanpa perlu memindai ulang QR sekolah.</span>
         </div>
       </section>
     </div>
@@ -1594,7 +1640,46 @@ async function profileView() {
 
   bindGlobalEvents();
   const logout = document.createElement("button"); logout.textContent = "Keluar";
-  logout.onclick = async () => { try { await portal.logout(); } finally { parentMemoryCache.clear(); clearParentSnapshot(); loginView(); } }; root.append(logout);
+  logout.onclick = async () => { try { await portal.logout(); } finally { await purgeLocalParentData(); loginView(); } }; root.append(logout);
+}
+
+let syncPromise: Promise<void> | null = null;
+let lastSyncCompletedAt = 0;
+
+async function recheckAndSync(force = false): Promise<void> {
+  if (
+    isSessionLocked() ||
+    Boolean(portal.enrollmentToken) ||
+    document.querySelector("#parent-login") !== null
+  ) {
+    return;
+  }
+  if (!force && Date.now() - lastSyncCompletedAt < 60_000) {
+    return;
+  }
+  if (syncPromise) return syncPromise;
+
+  syncPromise = (async () => {
+    if (!portal.connected) {
+      const state = await portal.start();
+      if (state === "unauthenticated") {
+        await purgeLocalParentData();
+        loginView();
+        return;
+      }
+      if (state === "offline") {
+        if (dashboardVisible) showOfflineNotice();
+        return;
+      }
+    }
+    if (portal.connected) {
+      await fetchDashboardData(selectedChildId || undefined);
+    }
+  })().finally(() => {
+    syncPromise = null;
+  });
+
+  return syncPromise;
 }
 
 async function start() {
@@ -1602,45 +1687,86 @@ async function start() {
     void promptOrOfferInstall();
   }
 
-  const snapshot = loadParentSnapshot();
-  const hasOfflineData = Boolean(snapshot?.children && snapshot.children.length > 0);
+  const rawUrl = new URL(location.href);
+  const rawHash = new URLSearchParams(rawUrl.hash.slice(1));
+  const hasIncomingAuthUrl = Boolean(
+    rawHash.get("token") ||
+    rawUrl.searchParams.get("token") ||
+    rawHash.get("parent_recovery") ||
+    rawHash.get("access_token")
+  );
+  const isLocked = isSessionLocked();
 
-  if (hasOfflineData) {
-    // 🚀 0ms Instant Cold Start from Persistent Cache (No Login Flicker!)
-    cachedChildren = snapshot!.children;
-    cachedParentName = snapshot!.profileName;
-    selectedChildId = snapshot!.selectedChildId || snapshot!.children[0]!.student_id;
-    const cachedToday = snapshot!.todayByChild?.[selectedChildId] || null;
-    const targetChild = cachedChildren.find(c => c.student_id === selectedChildId) || cachedChildren[0]!;
-
-    if (cachedToday) {
-      renderDashboardUI(cachedChildren, targetChild, cachedToday);
-    } else {
-      void dashboard(selectedChildId);
+  let snapshot: ParentOfflineSnapshot | null = null;
+  if (!hasIncomingAuthUrl && !isLocked) {
+    snapshot = loadParentSnapshot();
+    if (!snapshot) {
+      snapshot = await loadParentSnapshotFromIdb();
     }
   }
 
+  const hasOfflineData = Boolean(snapshot?.children && snapshot.children.length > 0);
+
+  if (hasOfflineData && snapshot) {
+    // 🚀 0ms Instant Cold Start from Persistent Cache (No Login Flicker!)
+    cachedChildren = snapshot.children;
+    cachedParentName = snapshot.profileName;
+    selectedChildId = snapshot.selectedChildId || snapshot.children[0]!.student_id;
+    const cachedToday = snapshot.todayByChild?.[selectedChildId] || null;
+    const targetChild = cachedChildren.find(c => c.student_id === selectedChildId) || cachedChildren[0]!;
+
+    renderDashboardUI(cachedChildren, targetChild, cachedToday ?? createFallbackTodayData(targetChild));
+  }
+
   try {
-    const isAuth = await portal.start();
-    if (!isAuth) {
-      clearParentSnapshot();
+    const authState = await portal.start();
+    if (authState === "unauthenticated") {
+      if (Boolean(portal.enrollmentToken)) {
+        resetMemoryCache();
+        loginView();
+        return;
+      }
+      await purgeLocalParentData();
       loginView();
       return;
     }
+
+    if (authState === "offline") {
+      if (dashboardVisible) {
+        showOfflineNotice();
+      } else {
+        loginView("Koneksi internet sedang terputus. Periksa jaringan lalu coba kembali.", true);
+      }
+      return;
+    }
+
+    // authState === "authenticated": enforce strict shared-device user isolation
+    const persisted = snapshot ?? (await loadParentSnapshotFromIdb());
+    if (
+      (persisted?.userId && portal.context?.id && persisted.userId !== portal.context.id) ||
+      (hasIncomingAuthUrl && persisted && persisted.userId !== portal.context?.id)
+    ) {
+      await purgeLocalParentData();
+      dashboardVisible = false;
+    }
+    if (portal.context?.id) {
+      saveParentSnapshot({ userId: portal.context.id });
+    }
+
     if (sessionStorage.getItem("aksis.parent.recovery")) {
       root.innerHTML = `<main class="parent-content"><form id="new-password"><h1>Password baru</h1><input type="password" name="password" minlength="12" maxlength="128" autocomplete="new-password" required><button>Simpan password</button><p role="status"></p></form></main>`;
       const form = document.querySelector<HTMLFormElement>("#new-password")!;
-      form.onsubmit = async e => { e.preventDefault(); try { await request("/parent/session/password", { method: "POST", body: JSON.stringify({password:new FormData(form).get("password")}) }); sessionStorage.removeItem("aksis.parent.recovery"); loginView("Password diperbarui. Masuk kembali."); } catch(error) { form.querySelector("p")!.textContent = error instanceof Error ? error.message : "Gagal menyimpan."; } }; return;
+      form.onsubmit = async e => { e.preventDefault(); try { await request("/parent/session/password", { method: "POST", body: JSON.stringify({password:new FormData(form).get("password")}) }); sessionStorage.removeItem("aksis.parent.recovery"); await purgeLocalParentData(); loginView("Password diperbarui. Masuk kembali."); } catch(error) { form.querySelector("p")!.textContent = error instanceof Error ? error.message : "Gagal menyimpan."; } }; return;
     }
 
-    if (hasOfflineData && dashboardVisible) {
+    if (dashboardVisible) {
       // Background silent data sync without locking UI
       void fetchDashboardData(selectedChildId);
     } else {
       await dashboard();
     }
-  } catch(error) {
-    if (hasOfflineData && dashboardVisible) {
+  } catch (error) {
+    if (dashboardVisible) {
       showOfflineNotice();
     } else {
       loginView(error instanceof Error ? error.message : "Belum dapat terhubung ke server sekolah.", true);
@@ -1651,9 +1777,8 @@ void start();
 
 window.addEventListener("online", () => {
   document.getElementById("offline-badge-bar")?.remove();
-  if (dashboardVisible && selectedChildId) {
-    void fetchDashboardData(selectedChildId);
-  }
+  void portal.flushPendingLogout();
+  void recheckAndSync(true);
 });
 
 window.addEventListener("offline", () => {
@@ -1662,4 +1787,16 @@ window.addEventListener("offline", () => {
   }
 });
 
-window.addEventListener("storage", event => { if (event.key === "aksis.parent.locked" && event.newValue === "1") { portal.clear(); clearParentSnapshot(); loginView("Sesi dikunci dari tab lain. Masuk kembali."); } });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    void recheckAndSync(false);
+  }
+});
+
+window.addEventListener("storage", event => {
+  if (event.key === LS_LOCKED_KEY && event.newValue === "1") {
+    portal.clear();
+    void purgeLocalParentData();
+    loginView("Sesi dikunci dari tab lain. Masuk kembali.");
+  }
+});

@@ -8,15 +8,16 @@ Jalankan `npm run dev:parent`; build produksi: `npm run build:parent`.
 ## Interface
 - `Child`: Model data anak tertaut (`student_id`, `school_name`, `full_name`, `student_number`, `class_name`, `relationship`, `photo_url`).
 - `ParentTodayData`: Ringkasan aktivitas hari ini (`profile`, `attendance`, `waste`, `library`, `extracurricular`, `events`).
-- `ParentOfflineSnapshot`: Snapshot data persisten `localStorage` (`aksis_parent_snapshot_v4`) menyimpan profil anak, daftar anak, dan ringkasan harian untuk 0ms cold-start.
-- `ParentSession`: Pengelola sesi orang tua dengan token isolasi.
+- `ParentOfflineSnapshot`: Snapshot data persisten yang diikat ke `userId` dan dicerminkan di `localStorage` (`aksis_parent_snapshot_v4`) serta `IndexedDB` (`aksis_parent_vault_db`) untuk 0ms cold-start dan ketahanan offline jangka panjang.
+- `ParentSession`: Pengelola sesi orang tua dengan persistensi bergulir **185 hari (> 6 bulan)** berbasis Cookie `HttpOnly` terenkripsi AES-256-GCM (`aksis_parent_v2`) dan cadangan *Encrypted Device Vault* (`x-parent-vault` via `/api/v1/parent/session/resume`).
 - `showSyncBar`: Indikator sinkronisasi data latar belakang non-blocking (progress bar halus 3px) tanpa mengunci UI.
 - `showOfflineNotice`: Banner status mode offline ketika koneksi internet terputus tanpa menendang pengguna ke form login.
 
 ## Invariants
 - Peluncuran aplikasi (Cold Start) me-render dashboard secara instan (0ms) dari snapshot lokal tanpa flicker form login pada pengguna yang sudah terotentikasi.
 - Sinkronisasi database berjalan di latar belakang (SWR pattern) tanpa memblokir interaksi sentuhan/klik pengguna (tanpa full-screen blocking overlay).
-- Mode offline tetap menampilkan data aktivitas terakhir secara read-only dengan indikator `"Mode Offline"`, dan otomatis sinkronisasi ulang saat jaringan kembali (`online` event listener).
+- Perangkat yang sudah terdaftar tetap tersinkron otomatis dengan akun wali dan seluruh daftar anak yang pernah ditautkan minimal selama **6 bulan penuh (185 hari *sliding lease*)** sejak terakhir dibuka—bahkan apabila OS ponsel sempat menghapus cookie browser atau sinyal seluler sempat terputus—tanpa meminta pindai ulang QR Portal Orang Tua dari sekolah.
+- Mode offline dan kegagalan jaringan transien (`5xx` / timeout) tidak pernah menghapus daftar anak lokal; aplikasi tetap menampilkan data aktivitas terakhir dengan indikator `"Mode Offline"`, dan otomatis sinkronisasi ulang saat jaringan kembali (`online`) maupun saat aplikasi kembali dibuka dari latar belakang (`visibilitychange`).
 - QR sekolah membuka sesi; orang tua menghubungkan anak menggunakan NISN/nomor siswa dan tanggal lahir. Hubungan anak dibatasi oleh `auth.uid()` serta `session_id`.
 - RPC `get_parent_child_today` menyediakan ringkasan dan waktu pembaruan. Hari/bulan serta format jam memakai zona waktu sekolah.
 - Poin berasal dari `waste_transactions.points_earned`. Setoran tanpa nilai poin diberi keterangan; UI tidak mengasumsikan konversi berat ke poin.
@@ -31,15 +32,5 @@ Jalankan `npm run dev:parent`; build produksi: `npm run build:parent`.
 - Mengirimkan permintaan HTTP ke `/parent/session`, `/parent/children`, dan `/parent/children/:id/today`.
 
 ## Verification
-- Run: `npm run build:parent && npm test`
-
-### Pengujian Historis & Migrasi
-```sh
-npx tsc -p apps/parent-pwa/tsconfig.json --noEmit
-npm run build:parent
-node tooling/test-parent-pwa.mjs
-bash tooling/test-parent-db-local.sh
-```
-
-Migrasi baru: `supabase/migrations/202609300001_parent_dashboard.sql`. Memerlukan migrasi sebelumnya, termasuk isolasi sesi orang tua dan kolom poin Bank Sampah.
+- Run: `npm run build:parent && npm test && npm run test:db:parent:local && npm run test:browser:parent:onboarding`
 

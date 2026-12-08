@@ -47,7 +47,7 @@ export function createApp() {
   if (config.NODE_ENV === "production" && config.RATE_LIMIT_BACKEND !== "database") throw new Error("Production requires RATE_LIMIT_BACKEND=database");
   app.use(helmet());
   app.use(compression());
-  app.use(cors({ origin: config.corsOrigins, credentials: true }));
+  app.use(cors({ origin: config.corsOrigins, credentials: true, exposedHeaders: ["x-parent-vault"] }));
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ limit: "10mb", extended: true }));
   app.use(collectMetrics);

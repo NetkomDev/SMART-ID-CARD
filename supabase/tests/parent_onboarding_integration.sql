@@ -72,9 +72,92 @@ set local role authenticated;
 select public.issue_parent_recovery('20000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000006',repeat('e',64));
 select public.issue_parent_recovery('20000000-0000-4000-8000-000000000001','10000000-0000-4000-8000-000000000006',repeat('f',64));
 reset role;
+
+-- 6-Month (185-day) Parent Device Session integration tests
+select pg_temp.check_ok(not has_table_privilege('anon','public.parent_device_sessions','select'),'anon cannot read parent_device_sessions');
+select pg_temp.check_ok(not has_table_privilege('authenticated','public.parent_device_sessions','select'),'authenticated cannot read parent_device_sessions');
+select pg_temp.check_ok(not has_function_privilege('anon','public.issue_parent_device_session(uuid,text,uuid)','execute'),'anon cannot issue device session');
+select pg_temp.check_ok(not has_function_privilege('authenticated','public.issue_parent_device_session(uuid,text,uuid)','execute'),'authenticated cannot issue device session');
+select pg_temp.check_ok(not has_function_privilege('authenticated','public.verify_and_touch_parent_device_session(text,uuid)','execute'),'authenticated cannot verify device session');
+select pg_temp.check_ok(not has_function_privilege('authenticated','public.revoke_parent_device_session(text)','execute'),'authenticated cannot revoke device session directly');
+
+select pg_temp.check_ok(
+  public.issue_parent_device_session('10000000-0000-4000-8000-000000000006',repeat('1',64),'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') > now() + interval '184 days',
+  'device session issued for >= 185 days (> 6 months)'
+);
+select pg_temp.check_ok(
+  public.verify_and_touch_parent_device_session(repeat('1',64),null)='10000000-0000-4000-8000-000000000006',
+  'active 6-month device session verifies guardian'
+);
+
+-- Simulate aging 10 days: verify_and_touch slides expiry back to ~185 days and prunes superseded auth.sessions
+insert into auth.sessions values('cccccccc-cccc-4ccc-8ccc-cccccccccccc','10000000-0000-4000-8000-000000000006');
+update public.parent_device_sessions
+set last_seen_at = now() - interval '10 days',
+    expires_at = now() + interval '175 days'
+where token_hash = repeat('1',64);
+select pg_temp.check_ok(
+  public.verify_and_touch_parent_device_session(repeat('1',64),'cccccccc-cccc-4ccc-8ccc-cccccccccccc')='10000000-0000-4000-8000-000000000006',
+  'aged device session renews sliding window'
+);
+select pg_temp.check_ok(
+  (select expires_at > now() + interval '184 days' from public.parent_device_sessions where token_hash = repeat('1',64)),
+  'sliding window extended back to 185 days'
+);
+select pg_temp.check_ok(
+  not exists(select 1 from auth.sessions where id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'),
+  'superseded auth.sessions row pruned automatically'
+);
+
+-- Simulate expired > 185 days device session
+insert into auth.sessions values('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','10000000-0000-4000-8000-000000000006');
+select public.issue_parent_device_session('10000000-0000-4000-8000-000000000006',repeat('2',64),null);
+update public.parent_device_sessions set expires_at = now() - interval '1 second' where token_hash = repeat('2',64);
+select pg_temp.check_ok(
+  public.verify_and_touch_parent_device_session(repeat('2',64),null) is null,
+  'expired (>6 months) device session denied'
+);
+
+-- Explicit logout revocation
+select public.issue_parent_device_session('10000000-0000-4000-8000-000000000006',repeat('3',64),'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+select public.revoke_parent_device_session(repeat('3',64));
+select pg_temp.check_ok(
+  public.verify_and_touch_parent_device_session(repeat('3',64),null) is null,
+  'logged-out device session immediately denied'
+);
+
+-- LRU 10-device cap enforcement
+do $$
+declare i int;
+begin
+  for i in 1..11 loop
+    perform public.issue_parent_device_session(
+      '10000000-0000-4000-8000-000000000006',
+      lpad(to_hex(100 + i), 64, '0'),
+      null
+    );
+    update public.parent_device_sessions
+    set last_seen_at = now() - make_interval(hours => (20 - i))
+    where token_hash = lpad(to_hex(100 + i), 64, '0');
+  end loop;
+end $$;
+select pg_temp.check_ok(
+  (select count(*) = 10 from public.parent_device_sessions where user_id='10000000-0000-4000-8000-000000000006' and revoked_at is null and expires_at > now()),
+  'max 10 active device sessions retained per guardian via LRU eviction'
+);
+
+-- Consuming personal recovery QR must revoke ALL active 6-month device leases on lost phone(s)
 select pg_temp.check_ok(public.consume_parent_recovery(repeat('e',64)) is null,'rotation revokes older QR');
 select pg_temp.check_ok(public.consume_parent_recovery(repeat('f',64))='10000000-0000-4000-8000-000000000006','valid recovery binds exact guardian');
 select pg_temp.check_ok(public.consume_parent_recovery(repeat('f',64)) is null,'recovery is single use');
+select pg_temp.check_ok(
+  (select count(*) = 0 from public.parent_device_sessions where user_id='10000000-0000-4000-8000-000000000006' and revoked_at is null),
+  'personal recovery QR revokes all previous 6-month device leases'
+);
+select pg_temp.check_ok(
+  public.verify_and_touch_parent_device_session(repeat('1',64),null) is null,
+  'lost phone 6-month vault cannot resume after personal recovery'
+);
 select set_config('request.jwt.claim.sub','10000000-0000-4000-8000-000000000006',true);
 set local role authenticated;
 select pg_temp.check_ok(not public.can_access_parent_child('80000000-0000-4000-8000-000000000001'),'recovery revokes lost phone JWT');

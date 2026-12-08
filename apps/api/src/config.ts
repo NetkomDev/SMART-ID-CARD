@@ -8,6 +8,7 @@ const environmentSchema = z.object({
   SUPABASE_ANON_KEY: z.string().min(1),
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1).default(""),
   SESSION_COOKIE_KEY: z.string().default(""),
+  SESSION_COOKIE_PREVIOUS_KEY: z.string().default(""),
   PUBLIC_APP_URL: z.url().default("http://localhost:4173"),
   CORS_ORIGINS: z.string().default("http://localhost:4173,http://localhost:4174,http://localhost:4175,http://localhost:4176,http://localhost:4177"),
   LOG_LEVEL: z.string().default("info"),
