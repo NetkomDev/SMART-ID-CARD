@@ -13,10 +13,100 @@ import {
 
 export type ParentAuthState = "authenticated" | "unauthenticated" | "offline";
 
+const SS_ENROLL_TOKEN_KEY = "aksis.parent.enroll_token";
+const QR_HEX_RE = /^[a-f0-9]{64}$/;
+
+function readSessionEnrollToken(): string {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const val = sessionStorage.getItem(SS_ENROLL_TOKEN_KEY) ?? "";
+      return QR_HEX_RE.test(val) ? val : "";
+    }
+  } catch {
+    /* Ignore storage access restrictions */
+  }
+  return "";
+}
+
+function writeSessionEnrollToken(token: string): void {
+  try {
+    if (typeof sessionStorage !== "undefined" && QR_HEX_RE.test(token)) {
+      sessionStorage.setItem(SS_ENROLL_TOKEN_KEY, token);
+    }
+  } catch {
+    /* Ignore storage access restrictions */
+  }
+}
+
+function clearSessionEnrollToken(): void {
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.removeItem(SS_ENROLL_TOKEN_KEY);
+    }
+  } catch {
+    /* Ignore storage access restrictions */
+  }
+}
+
+function resolveApiErrorMessage(errObj: unknown): string {
+  const err = errObj as {
+    message?: unknown;
+    details?: {
+      formErrors?: unknown;
+      fieldErrors?: Record<string, unknown>;
+    };
+  } | null;
+
+  const fieldErrors = err?.details?.fieldErrors;
+  if (fieldErrors && typeof fieldErrors === "object") {
+    const priorityKeys = [
+      "token",
+      "nisn",
+      "date_of_birth",
+      "full_name",
+      "phone",
+    ];
+    const allKeys = [
+      ...priorityKeys,
+      ...Object.keys(fieldErrors).filter((k) => !priorityKeys.includes(k)),
+    ];
+    for (const key of allKeys) {
+      const list = fieldErrors[key];
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === "string" && item.trim()) {
+            return item.trim();
+          }
+        }
+      }
+    }
+  }
+
+  const formErrors = err?.details?.formErrors;
+  if (Array.isArray(formErrors)) {
+    for (const item of formErrors) {
+      if (typeof item === "string" && item.trim()) {
+        return item.trim();
+      }
+    }
+  }
+
+  const rawMsg = typeof err?.message === "string" ? err.message.trim() : "";
+  if (
+    rawMsg === "Invalid request body" ||
+    rawMsg === "Invalid request query" ||
+    rawMsg === "Invalid request params"
+  ) {
+    return "Data yang dimasukkan belum lengkap atau formatnya belum sesuai. Periksa kembali isian formulir.";
+  }
+
+  return rawMsg || "Layanan belum dapat dihubungi.";
+}
+
 /**
  * Parent credentials stay in an encrypted HttpOnly cookie (185 days) backed up by
  * an opaque server-encrypted AES-256-GCM device vault in IndexedDB + localStorage.
- * Browser JavaScript never receives or stores raw access, refresh, device, or QR tokens.
+ * Browser JavaScript never receives or stores raw access, refresh, device, or QR tokens in localStorage.
  */
 export class ParentSession {
   context: PortalContext | null = null;
@@ -72,7 +162,7 @@ export class ParentSession {
     const body = await res.json().catch(() => null);
     if (!res.ok || !body?.success) {
       throw new PortalError(
-        body?.error?.message ?? "Layanan belum dapat dihubungi.",
+        resolveApiErrorMessage(body?.error),
         res.status,
         body?.error?.code ?? "SERVER_UNAVAILABLE",
       );
@@ -265,12 +355,17 @@ export class ParentSession {
 
     const url = new URL(location.href);
     const fragment = new URLSearchParams(url.hash.slice(1));
-    const schoolToken = fragment.get("token") || url.searchParams.get("token");
+    const rawSchoolToken =
+      fragment.get("token") || url.searchParams.get("token");
+    const hasFreshUrlEnrollToken = Boolean(
+      rawSchoolToken && QR_HEX_RE.test(rawSchoolToken),
+    );
     const recoveryToken = fragment.get("parent_recovery");
-    if (schoolToken && /^[a-f0-9]{64}$/.test(schoolToken)) {
-      this.enrollmentToken = schoolToken;
+    if (hasFreshUrlEnrollToken && rawSchoolToken) {
+      this.enrollmentToken = rawSchoolToken;
+      writeSessionEnrollToken(rawSchoolToken);
     }
-    if (recoveryToken && /^[a-f0-9]{64}$/.test(recoveryToken)) {
+    if (recoveryToken && QR_HEX_RE.test(recoveryToken)) {
       this.recoveryToken = recoveryToken;
     }
     const access = fragment.get("access_token");
@@ -285,6 +380,8 @@ export class ParentSession {
     if (this.recoveryToken) {
       const token = this.recoveryToken;
       this.recoveryToken = "";
+      this.enrollmentToken = "";
+      clearSessionEnrollToken();
       this.unlockStorage();
       await clearStoredSnapshot();
       this.onPurge?.();
@@ -292,6 +389,8 @@ export class ParentSession {
     }
 
     if (access && refresh) {
+      this.enrollmentToken = "";
+      clearSessionEnrollToken();
       this.unlockStorage();
       await clearStoredSnapshot();
       this.onPurge?.();
@@ -302,11 +401,17 @@ export class ParentSession {
       if (recovery) sessionStorage.setItem("aksis.parent.recovery", "1");
     }
 
-    if (this.enrollmentToken) {
+    // Row 1 of State Matrix: Fresh QR scan in URL explicitly opens enrollment form
+    if (hasFreshUrlEnrollToken && this.enrollmentToken) {
       return "unauthenticated";
     }
 
+    const cachedEnrollToken =
+      (QR_HEX_RE.test(this.enrollmentToken) ? this.enrollmentToken : "") ||
+      readSessionEnrollToken();
+
     if (isSessionLocked()) {
+      this.enrollmentToken = cachedEnrollToken;
       return "unauthenticated";
     }
 
@@ -329,6 +434,7 @@ export class ParentSession {
         error instanceof PortalError &&
         (error.status === 401 || error.status === 403)
       ) {
+        this.enrollmentToken = cachedEnrollToken;
         return "unauthenticated";
       }
       if (this.isTransientError(error)) {
@@ -341,6 +447,9 @@ export class ParentSession {
       this.context = await this.request<PortalContext>(
         "/parent/session/context",
       );
+      // Row 3 of State Matrix: Active authenticated session clears any stale sessionStorage QR token
+      this.enrollmentToken = "";
+      clearSessionEnrollToken();
       this.unlockStorage();
 
       // Upgrade active legacy cookies lacking a local 6-month device vault once in background
@@ -360,6 +469,7 @@ export class ParentSession {
       ) {
         await clearStoredVault();
         this.clear();
+        this.enrollmentToken = cachedEnrollToken;
         return "unauthenticated";
       }
       this.clear();
@@ -376,12 +486,33 @@ export class ParentSession {
     full_name: string;
     phone: string;
   }) {
+    if (!QR_HEX_RE.test(this.enrollmentToken)) {
+      this.enrollmentToken = readSessionEnrollToken();
+    }
+    if (!QR_HEX_RE.test(this.enrollmentToken)) {
+      throw new PortalError(
+        "Sesi Kode QR pendaftaran tidak ditemukan atau sudah berakhir. Silakan pindai ulang QR Portal Orang Tua dari sekolah.",
+        422,
+        "QR_TOKEN_MISSING",
+      );
+    }
+
     this.unlockStorage();
-    await this.publicRequest("enroll", {
-      ...body,
-      token: this.enrollmentToken,
-    });
+    try {
+      await this.publicRequest("enroll", {
+        ...body,
+        token: this.enrollmentToken,
+      });
+    } catch (error) {
+      if (error instanceof PortalError && error.code === "QR_TOKEN_INVALID") {
+        this.enrollmentToken = "";
+        clearSessionEnrollToken();
+      }
+      throw error;
+    }
+
     this.enrollmentToken = "";
+    clearSessionEnrollToken();
     await clearStoredSnapshot();
     this.onPurge?.();
     return this.start();
@@ -441,6 +572,8 @@ export class ParentSession {
     this.epoch++;
     this.abortController.abort();
     this.abortController = new AbortController();
+    this.enrollmentToken = "";
+    clearSessionEnrollToken();
 
     const oldVault = await readStoredVault();
     const oldCsrf = this.csrf;

@@ -139,6 +139,14 @@ dialog.modal-overlay { position: fixed; inset: auto 0 0; width: min(680px,100%);
 .login header { background: #174b38; }
 .login .brand { font-size: 1rem; }
 .link-card { margin: 0; gap: 8px; }
+.auth-status-banner { margin: 0 0 12px; font-size: .92rem; line-height: 1.5; color: var(--muted); transition: background .15s, border-color .15s, color .15s; }
+.auth-status-banner.is-loading { padding: 12px 14px; border-radius: 14px; background: #eff6ff; border: 1px solid #93c5fd; color: #1e40af; font-weight: 600; }
+.auth-status-banner.is-error { padding: 12px 14px; border-radius: 14px; background: #fef2f2; border: 1.5px solid #fca5a5; color: #991b1b; font-weight: 650; }
+.auth-error-box { padding: 13px 15px; border-radius: 14px; background: #fef2f2; border: 1.5px solid #ef4444; color: #991b1b; font-size: .88rem; font-weight: 700; line-height: 1.45; box-shadow: 0 4px 14px rgba(239, 68, 68, 0.12); }
+#parent-login input.input-invalid { border-color: #dc2626 !important; background: #fff5f5 !important; box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.16); }
+.parent-toast { position: fixed; bottom: 24px; top: auto; left: 50%; transform: translateX(-50%); background: #0f172a; color: #ffffff; padding: 12px 18px; border-radius: 16px; box-shadow: 0 10px 25px rgba(0, 0, 0, 0.3); z-index: 100001; font-size: .88rem; font-weight: 650; width: max-content; max-width: calc(100vw - 28px); text-align: center; border: 1px solid #2563eb; line-height: 1.45; overflow-wrap: anywhere; transition: opacity .4s ease-out; }
+.parent-toast.is-error { top: max(18px, env(safe-area-inset-top)); bottom: auto; background: #991b1b; color: #ffffff; border: 1.5px solid #fca5a5; box-shadow: 0 12px 28px rgba(153, 27, 27, 0.35); }
+.parent-toast.is-fading { opacity: 0; }
 .persistent-access-note { display: grid; gap: 4px; padding: 15px 16px; border: 1px solid #cce7d7; border-radius: 15px; background: #eaf7ef; color: #155d40; }
 .persistent-access-note strong { font-size: .86rem; }
 .persistent-access-note span { color: #55756a; font-size: .74rem; line-height: 1.45; }

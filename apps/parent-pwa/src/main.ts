@@ -11,6 +11,22 @@ import {
   writeStoredSnapshot,
 } from "../../shared/parent-vault-store";
 import { setupInstallPrompt, promptOrOfferInstall, isInstalled } from "../../shared/install-prompt";
+import {
+  cleanFullNameInput,
+  cleanNisnInput,
+  getLocalTodayIso,
+  normalizeWhatsApp,
+} from "../../shared/parent-input";
+
+function maybeOfferInstall() {
+  if (
+    !isInstalled() &&
+    !portal.enrollmentToken &&
+    !document.querySelector("#parent-login")
+  ) {
+    void promptOrOfferInstall();
+  }
+}
 
 function showLoadingOverlay(show: boolean, text = "Memproses...") {
   const overlay = document.getElementById("loading-overlay");
@@ -262,16 +278,21 @@ function showSyncBar(show: boolean) {
   }
 }
 
-function showToastNotification(msg: string) {
+function showToastNotification(
+  msg: string,
+  variant: "info" | "error" = "info",
+) {
+  document.querySelectorAll(".parent-toast").forEach((el) => el.remove());
   const toast = document.createElement("div");
-  toast.style.cssText = "position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#0f172a;color:white;padding:12px 20px;border-radius:16px;box-shadow:0 10px 25px rgba(0,0,0,0.3);z-index:10000;font-size:0.88rem;font-weight:600;max-width:90%;text-align:center;border:1px solid #2563eb;";
-  toast.innerHTML = msg;
+  toast.className =
+    variant === "error" ? "parent-toast is-error" : "parent-toast";
+  toast.textContent = msg;
   document.body.appendChild(toast);
+  const durationMs = variant === "error" ? 5500 : 4000;
   setTimeout(() => {
-    toast.style.opacity = "0";
-    toast.style.transition = "opacity 0.4s ease-out";
+    toast.classList.add("is-fading");
     setTimeout(() => toast.remove(), 400);
-  }, 4000);
+  }, durationMs);
 }
 
 function checkFaceQualityAndAlignment(canvas: HTMLCanvasElement): { isValid: boolean; message: string } {
@@ -717,30 +738,163 @@ function openAbsencePermitModal(
   };
 }
 
-function loginView(message = "Pindai QR Portal Orang Tua dari sekolah untuk mendaftar. Sudah punya akun? Minta QR pribadi kepada admin jika perlu masuk kembali.", _isError = false) {
-  viewRevision++; dashboardVisible = false;
+function loginView(
+  message = "Pindai QR Portal Orang Tua dari sekolah untuk mendaftar. Sudah punya akun? Minta QR pribadi kepada admin jika perlu masuk kembali.",
+  isError = false,
+) {
+  viewRevision++;
+  dashboardVisible = false;
   const hasQR = Boolean(portal.enrollmentToken);
+  const todayIso = getLocalTodayIso();
+  const initialMsg =
+    hasQR && !isError
+      ? "Lengkapi data berikut sesuai data anak di sekolah. Tidak perlu email atau password."
+      : message;
   root.innerHTML = `<main class="parent-content"><section class="link-card"><h1>Portal Orang Tua</h1>
-    <p id="auth-message" role="status">${esc(hasQR && !_isError ? "Lengkapi data berikut sesuai data anak di sekolah. Tidak perlu email atau password." : message)}</p>
-    ${hasQR ? `<form id="parent-login">
-    <label>NISN anak<input name="nisn" inputmode="numeric" pattern="[0-9]{4,20}" minlength="4" maxlength="20" required></label>
-    <label>Tanggal lahir anak<input name="date_of_birth" type="date" max="${new Date().toISOString().slice(0,10)}" required></label>
-    <label>Nama lengkap orang tua / wali<input name="full_name" minlength="3" maxlength="200" autocomplete="name" required></label>
-    <label>Nomor WhatsApp orang tua / wali<input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="40" placeholder="081234567890" required></label>
+    <p id="auth-message" class="auth-status-banner${isError ? " is-error" : ""}" role="status">${esc(initialMsg)}</p>
+    ${
+      hasQR
+        ? `<form id="parent-login" novalidate>
+    <label>NISN anak<input name="nisn" inputmode="numeric" autocomplete="off" maxlength="30" placeholder="Contoh: 0075849305"></label>
+    <label>Tanggal lahir anak<input name="date_of_birth" type="date" max="${esc(todayIso)}"></label>
+    <label>Nama lengkap orang tua / wali<input name="full_name" autocomplete="name" maxlength="200" placeholder="Sesuai nama orang tua / wali"></label>
+    <label>Nomor WhatsApp orang tua / wali<input name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="40" placeholder="081234567890"></label>
     <p>Nomor WA menjadi ID wali di sekolah ini. Nomor belum diverifikasi melalui WhatsApp. Simpan aplikasi di HP pribadi Anda.</p>
-    <button type="submit">Daftar dan masuk</button></form>` : `<p>Buka kamera HP untuk memindai QR dari admin sekolah. Sesi yang masih aktif akan masuk otomatis saat aplikasi dibuka.</p>`}
+    <div id="auth-error-box" class="auth-error-box" role="alert" hidden></div>
+    <button type="submit">Daftar dan masuk</button></form>`
+        : `<p>Buka kamera HP untuk memindai QR dari admin sekolah. Sesi yang masih aktif akan masuk otomatis saat aplikasi dibuka.</p>`
+    }
     <p>Jika berganti HP atau sesi berakhir, minta QR pribadi kepada admin. QR pribadi bersifat rahasia dan berlaku sekali selama 24 jam.</p></section></main>`;
+
   const form = document.querySelector<HTMLFormElement>("#parent-login");
-  if (!form) return;
+  if (!form) {
+    maybeOfferInstall();
+    return;
+  }
+
   const status = document.getElementById("auth-message")!;
-  form.onsubmit = async e => {
-    e.preventDefault(); const d = new FormData(form), button = form.querySelector<HTMLButtonElement>("button")!;
-    button.disabled = true; status.textContent = "Memeriksa data dan menyiapkan akun…";
+  const errorBox = document.getElementById("auth-error-box") as HTMLDivElement;
+  const inputs = {
+    nisn: form.querySelector<HTMLInputElement>('[name="nisn"]')!,
+    date_of_birth: form.querySelector<HTMLInputElement>(
+      '[name="date_of_birth"]',
+    )!,
+    full_name: form.querySelector<HTMLInputElement>('[name="full_name"]')!,
+    phone: form.querySelector<HTMLInputElement>('[name="phone"]')!,
+  };
+
+  const clearFieldError = (el: HTMLInputElement) => {
+    el.classList.remove("input-invalid");
+    el.removeAttribute("aria-invalid");
+  };
+
+  for (const el of Object.values(inputs)) {
+    el.addEventListener("input", () => clearFieldError(el));
+    el.addEventListener("change", () => clearFieldError(el));
+  }
+
+  const showFormError = (errMsg: string, invalidField?: HTMLInputElement) => {
+    status.className = "auth-status-banner is-error";
+    status.textContent = errMsg;
+    errorBox.textContent = `⚠️ ${errMsg}`;
+    errorBox.hidden = false;
+    if (invalidField) {
+      invalidField.classList.add("input-invalid");
+      invalidField.setAttribute("aria-invalid", "true");
+      invalidField.focus();
+    }
+    showToastNotification(`⚠️ ${errMsg}`, "error");
+    errorBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    for (const el of Object.values(inputs)) clearFieldError(el);
+
+    const d = new FormData(form);
+    const button = form.querySelector<HTMLButtonElement>("button")!;
+
+    const nisn = cleanNisnInput(String(d.get("nisn") ?? ""));
+    if (!/^\d{4,20}$/.test(nisn)) {
+      showFormError(
+        "Masukkan NISN anak yang benar (4 hingga 20 digit angka).",
+        inputs.nisn,
+      );
+      return;
+    }
+
+    const date_of_birth = String(d.get("date_of_birth") ?? "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date_of_birth)) {
+      showFormError(
+        "Pilih tanggal lahir anak terlebih dahulu.",
+        inputs.date_of_birth,
+      );
+      return;
+    }
+    if (date_of_birth > getLocalTodayIso()) {
+      showFormError(
+        "Tanggal lahir anak tidak boleh melebihi tanggal hari ini.",
+        inputs.date_of_birth,
+      );
+      return;
+    }
+
+    const full_name = cleanFullNameInput(String(d.get("full_name") ?? ""));
+    if (full_name.length < 3) {
+      showFormError(
+        "Masukkan nama lengkap orang tua atau wali (minimal 3 karakter).",
+        inputs.full_name,
+      );
+      return;
+    }
+
+    const rawPhone = String(d.get("phone") ?? "");
     try {
-      await portal.enroll({ nisn: String(d.get("nisn")), date_of_birth: String(d.get("date_of_birth")), full_name: String(d.get("full_name")), phone: String(d.get("phone")) });
+      normalizeWhatsApp(rawPhone);
+    } catch (phoneErr) {
+      showFormError(
+        phoneErr instanceof Error
+          ? phoneErr.message
+          : "Gunakan nomor WhatsApp Indonesia yang valid, misalnya 081234567890.",
+        inputs.phone,
+      );
+      return;
+    }
+
+    button.disabled = true;
+    button.textContent = "Memeriksa data & menyiapkan akun...";
+    errorBox.hidden = true;
+    errorBox.textContent = "";
+    status.className = "auth-status-banner is-loading";
+    status.textContent = "Memeriksa data dan menyiapkan akun…";
+
+    try {
+      await portal.enroll({
+        nisn,
+        date_of_birth,
+        full_name,
+        phone: rawPhone,
+      });
       await dashboard();
-    } catch (error) { status.textContent = error instanceof Error ? error.message : "Gagal masuk."; }
-    finally { button.disabled = false; }
+    } catch (error) {
+      let errMsg = "Gagal memproses pendaftaran. Silakan coba lagi.";
+      if (error instanceof PortalError) {
+        errMsg = error.message;
+      } else if (
+        error instanceof Error &&
+        (error.name === "TypeError" ||
+          /failed to fetch|networkerror|load failed/i.test(error.message))
+      ) {
+        errMsg =
+          "Koneksi internet terputus atau server belum dapat dihubungi. Periksa jaringan HP Anda lalu coba lagi.";
+      } else if (error instanceof Error && error.message.trim()) {
+        errMsg = error.message;
+      }
+      showFormError(errMsg);
+    } finally {
+      button.disabled = false;
+      button.textContent = "Daftar dan masuk";
+    }
   };
 }
 
@@ -1309,6 +1463,7 @@ async function dashboard(forceChildId?: string): Promise<boolean> {
     if (cachedToday) {
       // 🚀 INSTANT RENDER (0ms delay)!
       renderDashboardUI(cachedChildren!, targetChild, cachedToday);
+      maybeOfferInstall();
       // Trigger background data sync silently
       void fetchDashboardData(selectedChildId);
       return true;
@@ -1336,7 +1491,9 @@ async function dashboard(forceChildId?: string): Promise<boolean> {
   `, "home");
   bindGlobalEvents();
 
-  return await fetchDashboardData(selectedChildId);
+  const ok = await fetchDashboardData(selectedChildId);
+  if (ok) maybeOfferInstall();
+  return ok;
 }
 
 function renderAttendancePill(status: string): string {
@@ -1682,11 +1839,7 @@ async function recheckAndSync(force = false): Promise<void> {
   return syncPromise;
 }
 
-async function start() {
-  if (!isInstalled()) {
-    void promptOrOfferInstall();
-  }
-
+async function runStart() {
   const rawUrl = new URL(location.href);
   const rawHash = new URLSearchParams(rawUrl.hash.slice(1));
   const hasIncomingAuthUrl = Boolean(
@@ -1760,6 +1913,7 @@ async function start() {
     }
 
     if (dashboardVisible) {
+      maybeOfferInstall();
       // Background silent data sync without locking UI
       void fetchDashboardData(selectedChildId);
     } else {
@@ -1773,7 +1927,37 @@ async function start() {
     }
   }
 }
+
+let startInFlight: Promise<void> | null = null;
+let startQueued = false;
+
+async function start(): Promise<void> {
+  if (startInFlight) {
+    startQueued = true;
+    return startInFlight;
+  }
+  startInFlight = (async () => {
+    do {
+      startQueued = false;
+      await runStart();
+    } while (startQueued);
+  })().finally(() => {
+    startInFlight = null;
+  });
+  return startInFlight;
+}
 void start();
+
+window.addEventListener("hashchange", () => {
+  const h = location.hash;
+  if (
+    h.includes("token=") ||
+    h.includes("parent_recovery=") ||
+    h.includes("access_token=")
+  ) {
+    void start();
+  }
+});
 
 window.addEventListener("online", () => {
   document.getElementById("offline-badge-bar")?.remove();

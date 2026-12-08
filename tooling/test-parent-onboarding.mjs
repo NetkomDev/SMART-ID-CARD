@@ -116,7 +116,7 @@ try {
   await page.goto(base + '#token=' + 'a'.repeat(64));
   await page.reload();
   await page.waitForSelector('#parent-login');
-  await page.evaluate(() => document.querySelector('dialog[open]')?.close());
+  assert.equal(await page.$('dialog[open]'), null, 'install modal must not block #parent-login');
   assert.equal(new URL(page.url()).hash, '');
 
   for (const width of [320, 390, 768]) {
@@ -125,14 +125,28 @@ try {
     await page.screenshot({ path: `${output}/enrollment-${width}.png`, fullPage: true });
   }
 
+  // Client pre-validation must show visible #auth-error-box near submit button without network call
   await page.type('[name=nisn]', '0012345678');
   await page.$eval('[name=date_of_birth]', e => (e.value = '2010-01-02'));
   await page.type('[name=full_name]', 'Nur Aisyah');
+  await page.type('[name=phone]', '123');
+  await page.$eval('#parent-login', e => e.requestSubmit());
+  await page.waitForFunction(() => {
+    const box = document.getElementById('auth-error-box');
+    return box && !box.hidden && box.textContent.includes('WhatsApp Indonesia');
+  });
+  assert.equal(payloads.length, 0, 'invalid phone blocked on client before network');
+
+  await page.$eval('[name=phone]', e => (e.value = ''));
   await page.type('[name=phone]', '081234567890');
 
   fail = true;
   await page.$eval('#parent-login', e => e.requestSubmit());
-  await page.waitForFunction(() => document.getElementById('auth-message')?.textContent === 'QR atau data anak tidak sesuai.');
+  await page.waitForFunction(() => {
+    const status = document.getElementById('auth-message');
+    const box = document.getElementById('auth-error-box');
+    return status?.textContent === 'QR atau data anak tidak sesuai.' && box && !box.hidden && box.textContent.includes('QR atau data anak tidak sesuai.');
+  });
   assert.equal(await page.$eval('#parent-login button', e => e.disabled), false);
 
   fail = false;
@@ -142,6 +156,7 @@ try {
   assert.equal(payloads[1].nisn, '0012345678');
   assert.equal(payloads[1].full_name, 'Nur Aisyah');
   assert.equal(await page.evaluate(() => Object.values(localStorage).some(value => value.includes('a'.repeat(64)))), false);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('aksis.parent.enroll_token')), null);
 
   await page.screenshot({ path: `${output}/dashboard.png`, fullPage: true });
 
