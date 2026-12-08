@@ -50,4 +50,5 @@
 - **Browser E2E Headless Chrome (`npm run test:browser:parent:onboarding`):**
   - Lulus seluruh skenario: pendaftaran QR awal, simulasi penghapusan cookie browser setelah berbulan-bulan tidak dibuka (pemulihan otomatis dari `IndexedDB` via `/session/resume` langsung ke `.parent-grid` tanpa layar *"Pindai QR Portal"*), ketahanan daftar anak saat server `503`/offline, pencabutan penuh saat klik **Keluar**, dan pemulihan QR pribadi di viewport `320px`, `390px`, dan `768px`.
 - **Deployment & Verifikasi Produksi Vercel (`https://www.aksis.co.id`):**
-  - Status Deployment: Menunggu pencatatan URL final deployment Vercel.
+  - Bundel produksi PWA Orang Tua terbaru (`assets/index-av5NLZY4.js`) dan endpoint `POST /api/v1/parent/session/resume` (`access-control-expose-headers: x-parent-vault`, `cache-control: private, no-store`) telah aktif di `https://www.aksis.co.id`.
+  - `npm run verify:production`: **PASS** (`10 entrypoints, API health, authentication boundary, and production assets verified at https://www.aksis.co.id`).
